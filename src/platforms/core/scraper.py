@@ -10,6 +10,7 @@ import logging
 import os
 import shutil
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Any, Optional
 
@@ -24,8 +25,20 @@ logger = logging.getLogger(__name__)
 _RETRY_DELAYS = (1.0, 2.5, 5.0)
 
 
-_PROXY_CACHE_TTL = 600.0
+_PROXY_CACHE_TTL = 24 * 3600.0
 _proxy_cache: dict[str, tuple[str, float]] = {}
+# URLs that already hit a bot check from the server IP. Skipping the direct
+# attempt saves a slow, useless request on every subsequent download.
+_direct_blocked: dict[str, float] = {}
+
+
+def _proxy_label(proxy: str | None) -> str:
+    """Return a log-safe proxy label without credentials."""
+    if not proxy:
+        return "direct"
+    parsed = urllib.parse.urlsplit(proxy)
+    host = parsed.hostname or ""
+    return f"proxy {host}:{parsed.port}" if host and parsed.port else "proxy"
 
 
 def _configured_proxies() -> list[str]:
@@ -270,10 +283,17 @@ class BaseScraper:
         proxies = _configured_proxies()
         if not proxies:
             return [None]
+        pool: list[str | None] = []
+        direct_blocked_at = _direct_blocked.get(url, 0.0)
+        if time.monotonic() - direct_blocked_at > _PROXY_CACHE_TTL:
+            pool.append(None)  # direct is free: use it whenever it works
         cached = _proxy_cache.get(url)
         if cached and time.monotonic() - cached[1] < _PROXY_CACHE_TTL:
-            return [cached[0], *(p for p in proxies if p != cached[0])]
-        return list(proxies)
+            pool.append(cached[0])
+            pool.extend(p for p in proxies if p != cached[0])
+        else:
+            pool.extend(proxies)
+        return pool
 
     @staticmethod
     def _restore_cookies(opts: dict[str, Any], source_file: str | None, domain: str | None) -> None:
@@ -389,6 +409,12 @@ class BaseScraper:
                             index + 1, len(pool)
                         )
                         continue
+                    # Direct exit is blocked for this video. Remember it so the
+                    # next request goes straight to the proxy pool.
+                    _direct_blocked[url] = time.monotonic()
+                    if len(pool) > 1:
+                        logger.warning("Bot-check from the server IP; switching to the proxy pool")
+                        continue
                     if not self._cookies_refreshed:
                         logger.warning(
                             "YouTube bot-check for %s (IP-level: cookies and player "
@@ -490,8 +516,14 @@ class BaseScraper:
                 return path
             except Exception as exc:  # noqa: BLE001 - try another exit IP
                 last_error = exc
-                logger.warning("yt-dlp download via %s failed for %s: %s", proxy, url, exc)
-                if _is_bot_detection_error(exc) or self._is_rate_limited(exc):
+                logger.warning(
+                    "yt-dlp download via %s failed for %s: %s", _proxy_label(proxy), url, exc
+                )
+                if _is_bot_detection_error(exc):
+                    if not proxy:
+                        _direct_blocked[url] = time.monotonic()
+                    continue
+                if self._is_rate_limited(exc):
                     continue
                 raise
 

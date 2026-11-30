@@ -114,8 +114,11 @@ A comma-separated pool is supported: YouTube also blocks some IP/video pairs ind
 extraction retries the next endpoint on a bot check and remembers the working one for the
 following download request (metadata and download are separate HTTP requests).
 
-Popular videos may still work without a proxy because they are served from YouTube's cache; less
-popular videos are checked per request.
+The direct connection is tried first and only URLs that hit a bot check from the server IP are
+routed through the pool afterwards. This matters for traffic quotas: YouTube embeds the exit IP in
+signed media URLs, so once a proxy is needed the **whole video** must pass through it — there is no
+way to fetch the media directly from another address. Budget roughly the video size per download;
+a 1 GB/month plan is enough for only a few dozen clips.
 
 ## API
 
